@@ -35,6 +35,8 @@ MODEL_LABELS = {
     "LightGBM": "LightGBM",
     "LR": "Logistic Regression",
 }
+PRIMARY_MODEL_NAME = "LightGBM"
+FALLBACK_MODEL_NAMES = ("RF", "LR")
 
 
 st.set_page_config(
@@ -323,52 +325,83 @@ def parse_auc_value(raw_value: object) -> float:
 @st.cache_data(show_spinner=False)
 def load_deployment_target() -> dict[str, object]:
     if not TEST_METRICS_PATH.exists():
-        return {"model_name": "RF", "auc": None}
+        return {"model_name": PRIMARY_MODEL_NAME, "auc": None}
 
     metrics = pd.read_csv(TEST_METRICS_PATH)
+    return select_deployment_target(metrics)
+
+
+def select_deployment_target(metrics: pd.DataFrame | None) -> dict[str, object]:
+    if metrics is None or metrics.empty or "Model" not in metrics.columns:
+        return {"model_name": PRIMARY_MODEL_NAME, "auc": None}
+
     auc_col = next((col for col in metrics.columns if "AUC" in col.upper()), None)
     if auc_col is None:
-        return {"model_name": "RF", "auc": None}
+        return {"model_name": PRIMARY_MODEL_NAME, "auc": None}
 
     metrics = metrics.copy()
+    metrics["Model"] = metrics["Model"].astype(str)
     metrics["auc_numeric"] = metrics[auc_col].map(parse_auc_value)
+
+    preferred_model_names = (PRIMARY_MODEL_NAME, *FALLBACK_MODEL_NAMES)
+    for preferred_model_name in preferred_model_names:
+        selected_rows = metrics.loc[
+            metrics["Model"] == preferred_model_name, "auc_numeric"
+        ]
+        if not selected_rows.empty:
+            return {
+                "model_name": preferred_model_name,
+                "auc": float(selected_rows.iloc[0]),
+            }
 
     for _, row in metrics.sort_values("auc_numeric", ascending=False).iterrows():
         model_name = str(row["Model"])
         if model_name in MODEL_LABELS:
             return {"model_name": model_name, "auc": float(row["auc_numeric"])}
 
-    return {"model_name": "RF", "auc": None}
+    return {"model_name": PRIMARY_MODEL_NAME, "auc": None}
+
+
+def get_lightgbm_classifier():
+    try:
+        from lightgbm import LGBMClassifier
+    except ModuleNotFoundError:
+        return None
+    return LGBMClassifier
 
 
 def build_model(model_name: str):
-    if model_name == "LightGBM":
-        try:
-            from lightgbm import LGBMClassifier
-        except ModuleNotFoundError:
-            model_name = "RF"
-        else:
-            return LGBMClassifier(
-                objective="binary",
-                learning_rate=0.05,
-                num_leaves=31,
-                colsample_bytree=0.9,
-                subsample=0.9,
-                subsample_freq=1,
-                min_child_samples=20,
-                n_estimators=500,
-                random_state=SEED,
-                verbose=-1,
+    if model_name == PRIMARY_MODEL_NAME:
+        classifier = get_lightgbm_classifier()
+        if classifier is not None:
+            return (
+                PRIMARY_MODEL_NAME,
+                classifier(
+                    objective="binary",
+                    learning_rate=0.05,
+                    num_leaves=31,
+                    colsample_bytree=0.9,
+                    subsample=0.9,
+                    subsample_freq=1,
+                    min_child_samples=20,
+                    n_estimators=500,
+                    random_state=SEED,
+                    verbose=-1,
+                ),
             )
+        model_name = FALLBACK_MODEL_NAMES[0]
 
     if model_name == "LR":
-        return LogisticRegression(max_iter=4000, random_state=SEED)
+        return ("LR", LogisticRegression(max_iter=4000, random_state=SEED))
 
-    return RandomForestClassifier(
-        n_estimators=500,
-        max_features="sqrt",
-        random_state=SEED,
-        n_jobs=1,
+    return (
+        "RF",
+        RandomForestClassifier(
+            n_estimators=500,
+            max_features="sqrt",
+            random_state=SEED,
+            n_jobs=1,
+        ),
     )
 
 
@@ -417,8 +450,8 @@ def load_model_bundle() -> dict[str, object]:
             "step": infer_step(feature, span),
         }
 
-    model_name = str(deployment_target["model_name"])
-    model = build_model(model_name)
+    requested_model_name = str(deployment_target["model_name"])
+    model_name, model = build_model(requested_model_name)
     model.fit(X_train, y_train)
 
     return {
@@ -483,7 +516,8 @@ def render_header(bundle: dict[str, object]) -> None:
           <div class="section-title">Deployment Summary</div>
           <div class="section-copy">
             The predictor is rebuilt from the existing training split at app startup and
-            deploys the best supported test-set model from the current metrics file.
+            is configured to deploy the LightGBM classifier for inference. If LightGBM
+            is unavailable at runtime, the app falls back to a supported backup model.
           </div>
           <div class="mini-grid">
             <div class="mini-stat">
